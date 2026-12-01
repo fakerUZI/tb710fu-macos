@@ -1,0 +1,16 @@
+diff --git a/package/Tb710fuPlatformServices/Tb710fuBacklight.cpp b/package/Tb710fuPlatformServices/Tb710fuBacklight.cpp
+index 07feade789c223e857660e6fe1577518836ce3c1..086ab046fd4231678b9cd8cbbdd94611efb27f7f 100644
+--- a/package/Tb710fuPlatformServices/Tb710fuBacklight.cpp
++++ b/package/Tb710fuPlatformServices/Tb710fuBacklight.cpp
+@@ -911,6 +911,11 @@ extern "C" int tb710fu_backlight_probe(unsigned *dev_id, unsigned *dev_ctl,
+     GeniI2c bus = {};
+     uint32_t config = 0;
+ 
++    if (((io.read(io.ctx, GENI_FW_REVISION) >> 8) & 255u) == GENI_PROTO_I2C) {
++        printf("TB710FU Backlight: FIFO disable=%x timing=%x clock=%x\n",
++               (unsigned)io.read(io.ctx, GENI_IF_DISABLE), (unsigned)io.read(io.ctx, GENI_SCL_COUNTERS),
++               (unsigned)io.read(io.ctx, GENI_CLK_CFG));
++    }
+     if (geni_i2c_prepare(&bus, &io, TB710FU_SY7758_ADDRESS, &config) != 0) {
+         fail(2u, (int)bus.error);
+         printf("TB710FU Backlight: engine not usable (config %08x)\n",

@@ -1,0 +1,166 @@
+diff --git a/package/Tb710fuPower/Tb710fuBattery.cpp b/package/Tb710fuPower/Tb710fuBattery.cpp
+index ec94ef159c3342172b982209ce70932b3578a83a..53b2e61a7684d04baf6aff6aa645b3a2aec506b2 100644
+--- a/package/Tb710fuPower/Tb710fuBattery.cpp
++++ b/package/Tb710fuPower/Tb710fuBattery.cpp
+@@ -27,6 +27,7 @@
+ #include <libkern/c++/OSSymbol.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
++#include "QcomUcsi.h"
+ extern "C" {
+ #include "Tb710fuBattmgr.h"
+ #include "Tb710fuPowerLink.h"
+@@ -51,6 +52,14 @@ namespace {
+ constexpr uint32_t kRequestMs = 2000, kRefreshMs = 60000, kSlowEvery = 10, kRing = 16, kMessage = 560;
+ constexpr char kChannel[] = "PMIC_RTR_ADSP_APPS";
+ 
++// The kernel collection has a fixed-size __PRELINK_TEXT window.
++constexpr char kUsbProbeArg[] __attribute__((section("__DATA_CONST,__const"))) = "usb-host-probe";
++constexpr char kUsbConnectorStatus[] __attribute__((section("__DATA_CONST,__const"))) = "TB710FU-USBC-ConnectorStatus";
++constexpr char kUsbConnectorLog[] __attribute__((section("__DATA_CONST,__const"))) =
++    "TB710FU USB-C: connector 1 connected=%d partner-type=%d usb=%d status=%08x\n";
++constexpr char kUsbProbeError[] __attribute__((section("__DATA_CONST,__const"))) =
++    "TB710FU USB-C: probe failed (state=%d status=%d)\n";
++
+ // One line per boot describing what the ADT says about the path this driver needs. Read-only.
+ void survey()
+ {
+@@ -74,10 +83,16 @@ void survey()
+ }
+ }
+ 
++static_assert(QCOM_UCSI_MAX_MESSAGE <= kMessage, "PMIC GLINK receive buffer must hold UCSI v2");
++
+ class Tb710fuBattery : public IOPMPowerSource {
+     OSDeclareDefaultStructors(Tb710fuBattery)
+     IOWorkLoop *loop = nullptr;
+     IOTimerEventSource *request = nullptr, *refresh = nullptr;
++    IOTimerEventSource *ucsiTimer = nullptr;
++    QcomUcsi ucsi = {};
++    uint32_t lastConnectorStatus = 0;
++    bool connectorStatusPublished = false;
+     IOInterruptEventSource *inbox = nullptr;
+     IOSimpleLock *ringLock = nullptr;
+     struct {uint32_t length; uint8_t data[kMessage];} ring[kRing];
+@@ -91,7 +106,12 @@ class Tb710fuBattery : public IOPMPowerSource {
+ 
+     static void linkState(void *context, int up) {
+         Tb710fuBattery *self = static_cast<Tb710fuBattery *>(context);
+-        if (!up) __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
++        if (!up) {
++            IOSimpleLockLock(self->ringLock);
++            self->ringHead = self->ringCount = 0;
++            IOSimpleLockUnlock(self->ringLock);
++            __atomic_store_n(&self->channelLost, 1u, __ATOMIC_RELEASE);
++        }
+         __atomic_store_n(&self->channelUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+         __atomic_store_n(&self->channelChanged, 1u, __ATOMIC_RELEASE);
+         self->inbox->interruptOccurred(nullptr, nullptr, 0);
+@@ -111,6 +131,54 @@ class Tb710fuBattery : public IOPMPowerSource {
+         self->inbox->interruptOccurred(nullptr, nullptr, 0);
+     }
+ 
++    // Runs on the battery work loop, sharing the existing PMIC GLINK client.
++    // Connector status is diagnostic. The host controller owns any role transition.
++    void clearConnectorStatus() {
++        if (connectorStatusPublished) removeProperty(kUsbConnectorStatus);
++        connectorStatusPublished = false;
++    }
++
++    void updateConnectorStatus() {
++        if (ucsi.state != kUcsiReady || !ucsi.status_valid) {
++            clearConnectorStatus();
++            return;
++        }
++        if (connectorStatusPublished && lastConnectorStatus == ucsi.status) return;
++        lastConnectorStatus = ucsi.status;
++        connectorStatusPublished = setProperty(kUsbConnectorStatus, ucsi.status, 32);
++        printf(kUsbConnectorLog,
++               ucsi.connected, ucsi.partner, ucsi.usb, ucsi.status);
++    }
++
++    void sendUcsi(const uint8_t *data, uint32_t size) {
++        if (size) {
++            const int error = tb710fu_power_link_send(link, data, size);
++            if (error) {
++                printf(kUsbProbeError, ucsi.state, error);
++                ucsi.state = kUcsiFailed;
++                ucsiTimer->cancelTimeout();
++            } else {
++                ucsiTimer->setTimeoutMS(5000);
++            }
++        } else if (!ucsi.expected_reply) {
++            if (ucsi.polling) ucsiTimer->setTimeoutMS(kUcsiPollMs);
++            else ucsiTimer->cancelTimeout();
++        }
++        updateConnectorStatus();
++    }
++
++    static void ucsiTimeout(OSObject *owner, IOTimerEventSource *) {
++        Tb710fuBattery *self = OSDynamicCast(Tb710fuBattery, owner);
++        if (!self || !self->wasUp || !__atomic_load_n(&self->channelUp, __ATOMIC_ACQUIRE)) return;
++        uint8_t out[QCOM_UCSI_MAX_MESSAGE];
++        const uint32_t size = ucsi_tick(&self->ucsi, out);
++        if (!size) {
++            printf(kUsbProbeError, self->ucsi.state, kIOReturnTimeout);
++            self->ucsi.state = kUcsiFailed;
++        }
++        self->sendUcsi(out, size);
++    }
++
+     void pump() {
+         if (!wasUp || !link) return;
+         uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES];
+@@ -229,6 +297,11 @@ class Tb710fuBattery : public IOPMPowerSource {
+                 tb710fu_battmgr_init(&self->bm);
+                 self->bm.sdp_limit_ua = self->sdpLimit;
+                 self->wasUp = false;
++                if (self->ucsiTimer) {
++                    self->ucsiTimer->cancelTimeout();
++                    self->ucsi = {};
++                    self->clearConnectorStatus();
++                }
+             }
+             const bool before = self->wasUp;
+             self->wasUp = up;
+@@ -240,6 +313,10 @@ class Tb710fuBattery : public IOPMPowerSource {
+                 self->pump();
+                 self->refresh->setTimeoutMS(kRefreshMs);
+                 printf("TB710FU battery: channel up\n");
++                if (self->ucsiTimer) {
++                    uint8_t out[QCOM_UCSI_MAX_MESSAGE];
++                    self->sendUcsi(out, ucsi_start(&self->ucsi, out));
++                }
+             }
+             if (!up && before) {
+                 self->request->cancelTimeout();
+@@ -261,6 +338,13 @@ class Tb710fuBattery : public IOPMPowerSource {
+             }
+             IOSimpleLockUnlock(self->ringLock);
+             if (!length) break;
++            if (self->ucsiTimer && length >= 12 && ucsi_get32(data) == QCOM_UCSI_OWNER) {
++                if (self->wasUp) {
++                    uint8_t out[QCOM_UCSI_MAX_MESSAGE];
++                    self->sendUcsi(out, ucsi_receive(&self->ucsi, data, length, out));
++                }
++                continue;
++            }
+             const int result = tb710fu_battmgr_receive(&self->bm, data, length);
+             if (result == BmAnswer || result == BmCycleDone) self->request->cancelTimeout();
+             self->handle(result);
+@@ -295,6 +379,15 @@ public:
+         if (!loop || !ringLock || !inbox || !request || !refresh || loop->addEventSource(inbox) != kIOReturnSuccess ||
+             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess)
+             return false;
++        uint32_t probe = 0;
++        if (PE_parse_boot_argn(kUsbProbeArg, &probe, sizeof(probe)) && probe == 1) {
++            ucsiTimer = IOTimerEventSource::timerEventSource(this, &Tb710fuBattery::ucsiTimeout);
++            if (ucsiTimer && loop->addEventSource(ucsiTimer) != kIOReturnSuccess) {
++                ucsiTimer->release();
++                ucsiTimer = nullptr;
++            }
++            if (!ucsiTimer) printf(kUsbProbeError, kUcsiIdleOff, kIOReturnNoResources);
++        }
+         native_battery_stats[0] = 1;
+         if (!tb710fu_power_link_acquire || !tb710fu_power_link_send) {
+             printf("TB710FU battery: no PMIC GLINK transport in this kernel; ADSP battery channel unread\n");

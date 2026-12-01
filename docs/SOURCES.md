@@ -41,3 +41,19 @@ git -C "$ADRENO_SRC" apply --check -p3 "$repo/patches/adreno-metal/0002-use-runt
 ```
 
 各组件的许可与版权声明见同目录的许可文件和源码头。
+
+## 设备仓增量补丁
+
+以下补丁以公开设备仓提交 `930877449aee3f875202dba06dc56e7a6af4bf17` 为基线。三份补丁均在该提交的干净源码副本上完成 `git apply --check --whitespace=error-all`。[设备仓基线](https://github.com/limingerf/UniXNU-tb710fu/tree/930877449aee3f875202dba06dc56e7a6af4bf17) · [许可](../patches/DEVICE-PATCHES.LICENSE)
+
+| 补丁 | 变更与验证 |
+| --- | --- |
+| [触控 SPI 与坐标报告](../patches/touch-input/0001-touch-spi-and-point-reports.patch) | 更新轮询 FIFO 传输、SPI 读缓冲和触点解析，并修正多个启动参数相邻时的字段解析。将补丁应用到基线后，原输入子系统的主机测试通过 338 项检查，包含坐标边界、重复触点和恢复帧。 |
+| [USB-C 连接状态](../patches/usb-c/0001-export-ucsi-connector-status.patch) | 通过现有 PMIC GLINK 通道读取连接器状态，并在诊断模式下发布属性。源码集成时将 [UCSI 头文件](../components/ucsi/QcomUcsi.h) 放在 `package/Tb710fuPower/`。协议模拟测试通过，真实外设枚举仍待验。 |
+| [背光 I²C 诊断](../patches/backlight/0001-log-geni-i2c-state.patch) | 在探测阶段记录 FIFO、时序及时钟配置。已检查补丁适用性，背光熄灭和唤醒仍待实机复验。 |
+
+补丁的 SHA-256 可在仓库根目录运行 `shasum -a 256 -c patches/SHA256SUMS` 核对。[校验清单](../patches/SHA256SUMS)
+
+## 镜像记录
+
+本次发布可下载补丁和源码。现有诊断镜像含设备专用配置和启动材料，安装及根卷镜像含 Apple IPSW 系统组件。独立 UEFI 调试固件也在原始固件卷中保留了本机路径，并包含来源尚待核实的预编译模块。这些候选已在本地保存并校验。[补丁发布页](https://github.com/fakerUZI/tb710fu-macos/releases/tag/patches-20261201)

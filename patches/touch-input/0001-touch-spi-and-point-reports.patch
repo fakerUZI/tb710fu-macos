@@ -1,0 +1,489 @@
+diff --git a/package/Tb710fuInput/Tb710fuGeni.c b/package/Tb710fuInput/Tb710fuGeni.c
+index 4c21b0ac768bf15799dd0ee22c1213927efc283b..8d0df81fc708db43482dec387764c6180eab24a4 100644
+--- a/package/Tb710fuInput/Tb710fuGeni.c
++++ b/package/Tb710fuInput/Tb710fuGeni.c
+@@ -24,10 +24,10 @@ static void geni_set_bits(struct tb710fu_geni_spi *spi, uint32_t offset, uint32_
+ 
+ static void geni_irq_clear_all(struct tb710fu_geni_spi *spi)
+ {
++    if (spi->poll_only) geni_write(spi, TB710FU_GENI_IRQ_EN, 0u);
+     geni_write(spi, TB710FU_GENI_GSI_EVENT_EN, 0u);
+     geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+     geni_write(spi, TB710FU_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
+-    geni_write(spi, TB710FU_GENI_IRQ_EN, 0xFFFFFFFFu);
+ }
+ 
+ static unsigned geni_bytes_per_word(const struct tb710fu_geni_spi *spi)
+@@ -185,16 +185,12 @@ int tb710fu_geni_init(struct tb710fu_geni_spi *spi)
+         return TB710FU_GENI_ERR_NODEV;
+     }
+ 
+-    /* geni_se_init: drop stale interrupts, enable the core clock, release
+-     * force-default and output controls. */
++    /* Keep the SPI firmware and pin state inherited from the boot loader.
++     * Do not force the serial engine back to its default state. */
+     geni_irq_clear_all(spi);
+     geni_set_bits(spi, TB710FU_GENI_CGC_CTRL, TB710FU_GENI_DEFAULT_CGC);
+     geni_set_bits(spi, TB710FU_GENI_DMA_GENERAL_CFG, 0x0Fu);
+     geni_write(spi, TB710FU_GENI_OUTPUT_CTRL, TB710FU_GENI_DEFAULT_OUTPUT_CTRL);
+-    geni_write(spi, TB710FU_GENI_FORCE_DEFAULT, TB710FU_GENI_FORCE_DEFAULT_BIT);
+-    geni_set_bits(spi, TB710FU_GENI_IRQ_EN,
+-                  TB710FU_GENI_IRQ_M | TB710FU_GENI_IRQ_S |
+-                      TB710FU_GENI_IRQ_DMA_TX | TB710FU_GENI_IRQ_DMA_RX);
+     {
+         uint32_t mode = geni_read(spi, TB710FU_GENI_DMA_MODE_EN);
+ 
+@@ -239,8 +235,11 @@ int tb710fu_geni_init(struct tb710fu_geni_spi *spi)
+     spi->last_cs = 0;
+     spi->last_result = TB710FU_GENI_OK;
+     spi->snap_valid = 0;
+-    /* polled completion: no engine interrupt reaches the GIC. */
+-    if (spi->poll_only == 1) geni_write(spi, TB710FU_GENI_IRQ_EN, 0u);
++    /* Expose interrupts only after setup, and only with an interrupt consumer. */
++    if (!spi->poll_only)
++        geni_set_bits(spi, TB710FU_GENI_IRQ_EN,
++                      TB710FU_GENI_IRQ_M | TB710FU_GENI_IRQ_S |
++                          TB710FU_GENI_IRQ_DMA_TX | TB710FU_GENI_IRQ_DMA_RX);
+     spi->state = TB710FU_GENI_IDLE;
+     return TB710FU_GENI_OK;
+ }
+@@ -297,7 +296,7 @@ int tb710fu_geni_set_clock(struct tb710fu_geni_spi *spi, unsigned speed_hz,
+     geni_write(spi, TB710FU_GENI_SER_M_CLK_CFG,
+                ((uint32_t)divider << TB710FU_GENI_CLK_DIV_SHIFT) |
+                    TB710FU_GENI_SER_CLK_EN);
+-    spi->cur_speed_hz = speed_hz;
++    spi->cur_speed_hz = (unsigned)(source_hz / (divider * spi->oversampling));
+     return TB710FU_GENI_OK;
+ }
+ 
+@@ -357,7 +356,7 @@ static void geni_handle_rx(struct tb710fu_geni_spi *spi)
+     if (bytes_per_word == 0u) return;
+     status = geni_read(spi, TB710FU_GENI_RX_FIFO_STATUS);
+     bytes = (size_t)(status & TB710FU_GENI_RX_WC_MASK) * bytes_per_word;
+-    if ((status & TB710FU_GENI_RX_LAST) != 0u) {
++    if (bytes && (status & TB710FU_GENI_RX_LAST) != 0u) {
+         unsigned valid = (status >> TB710FU_GENI_RX_LAST_VALID_SHIFT) &
+                          TB710FU_GENI_RX_LAST_VALID_MASK;
+ 
+@@ -506,27 +505,26 @@ int tb710fu_geni_transfer(struct tb710fu_geni_spi *spi, const uint8_t *tx,
+     for (spin = 0u; spin < spi->poll_limit; ++spin) {
+         uint32_t irq = geni_read(spi, TB710FU_GENI_M_IRQ_STATUS);
+ 
+-        if (irq == 0u) {
+-            if (spi->io.delay_us) spi->io.delay_us(spi->io.ctx, 1u);
+-            continue;
+-        }
+-        geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, irq);
+         if ((irq & TB710FU_GENI_M_ERRORS) != 0u) {
+             status = TB710FU_GENI_ERR_IO;
+             break;
+         }
+-        if ((irq & (TB710FU_GENI_M_RX_FIFO_WATERMARK | TB710FU_GENI_M_RX_FIFO_LAST)) != 0u)
++        if (spi->xfer_rx_left)
+             geni_handle_rx(spi);
+-        if ((irq & TB710FU_GENI_M_TX_FIFO_WATERMARK) != 0u && spi->xfer_tx)
+-            (void)geni_handle_tx(spi);
+         if ((irq & TB710FU_GENI_M_CMD_DONE) != 0u) {
+-            if (spi->xfer_rx && spi->xfer_rx_left) geni_handle_rx(spi);
++            geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, irq);
+             status = (spi->xfer_tx_left || spi->xfer_rx_left)
+                          ? TB710FU_GENI_ERR_IO
+                          : TB710FU_GENI_OK;
+             if (spi->xfer_tx_left) geni_write(spi, TB710FU_GENI_TX_WATERMARK, 0u);
+             break;
+         }
++        if (spi->xfer_tx_left)
++            (void)geni_handle_tx(spi);
++        if (irq)
++            geni_write(spi, TB710FU_GENI_M_IRQ_CLEAR, irq);
++        if (spi->io.delay_us)
++            spi->io.delay_us(spi->io.ctx, 1u);
+     }
+ 
+     if (status != TB710FU_GENI_OK) {
+diff --git a/package/Tb710fuInput/Tb710fuGeni.h b/package/Tb710fuInput/Tb710fuGeni.h
+index fdd41611c2075636a9ce5d62625d71872042144e..dd491db1fc55c7bd16e46eaed9e653a1fe2b8394 100644
+--- a/package/Tb710fuInput/Tb710fuGeni.h
++++ b/package/Tb710fuInput/Tb710fuGeni.h
+@@ -91,7 +91,7 @@
+ #define TB710FU_GENI_M_CMD_ABORT          (1u << 1)
+ #define TB710FU_GENI_M_CMD_TX_ONLY        1u
+ #define TB710FU_GENI_M_CMD_RX_ONLY        2u
+-#define TB710FU_GENI_M_CMD_TX_RX          3u
++#define TB710FU_GENI_M_CMD_TX_RX          (TB710FU_GENI_M_CMD_TX_ONLY | TB710FU_GENI_M_CMD_RX_ONLY)
+ #define TB710FU_GENI_TRANS_LEN_MASK       0xFFFFFFu
+ #define TB710FU_GENI_WORD_LEN_MIN         4u
+ #define TB710FU_GENI_CPHA_BIT             (1u << 0)
+diff --git a/package/Tb710fuInput/Tb710fuInputConfig.c b/package/Tb710fuInput/Tb710fuInputConfig.c
+index e14d1ab7ea0dd62bfe952910e39894afe7640ab1..f54636b39b3c234517cbb1a9bfbab1af1bd86cc8 100644
+--- a/package/Tb710fuInput/Tb710fuInputConfig.c
++++ b/package/Tb710fuInput/Tb710fuInputConfig.c
+@@ -4,6 +4,7 @@
+ #include "Tb710fuInputConfig.h"
+ 
+ #include <stddef.h>
++#include <string.h>
+ 
+ static int is_space(char c)
+ {
+@@ -22,9 +23,9 @@ static int name_is(const char *name, unsigned len, const char *want)
+ 
+ /* Accept exactly one decimal digit: the levels are small on purpose so that a
+  * typo cannot silently select a higher privilege. */
+-static int parse_level(const char *value, int *out)
++static int parse_level(const char *value, size_t length, int *out)
+ {
+-    if (!value || value[0] < '0' || value[0] > '9' || value[1] != '\0') return -1;
++    if (length != 1 || value[0] < '0' || value[0] > '9') return -1;
+     *out = value[0] - '0';
+     return 0;
+ }
+@@ -40,9 +41,9 @@ void tb710fu_input_options_default(struct tb710fu_input_options *options)
+     options->frame_limit = 0;
+ }
+ 
+-int tb710fu_input_option(const char *name, unsigned name_len,
+-                         const char *value, struct tb710fu_input_options *options,
+-                         const char **error)
++static int input_option(const char *name, unsigned name_len,
++                        const char *value, size_t value_len,
++                        struct tb710fu_input_options *options, const char **error)
+ {
+     int level = 0;
+ 
+@@ -53,7 +54,7 @@ int tb710fu_input_option(const char *name, unsigned name_len,
+     }
+ 
+     if (name_is(name, name_len, "tb710fu-touch")) {
+-        if (parse_level(value, &level) != 0 || level > (int)TB710FU_TOUCH_FULL) {
++        if (parse_level(value, value_len, &level) != 0 || level > (int)TB710FU_TOUCH_FULL) {
+             if (error) *error = "tb710fu-touch wants 0..3";
+             return 0;
+         }
+@@ -61,7 +62,7 @@ int tb710fu_input_option(const char *name, unsigned name_len,
+         return 0;
+     }
+     if (name_is(name, name_len, "tb710fu-keys")) {
+-        if (parse_level(value, &level) != 0 || level > (int)TB710FU_KEYS_ON) {
++        if (parse_level(value, value_len, &level) != 0 || level > (int)TB710FU_KEYS_ON) {
+             if (error) *error = "tb710fu-keys wants 0..1";
+             return 0;
+         }
+@@ -69,7 +70,7 @@ int tb710fu_input_option(const char *name, unsigned name_len,
+         return 0;
+     }
+     if (name_is(name, name_len, "tb710fu-touch-fuse")) {
+-        if (parse_level(value, &level) != 0 || level > 1) {
++        if (parse_level(value, value_len, &level) != 0 || level > 1) {
+             if (error) *error = "tb710fu-touch-fuse wants 0..1";
+             return 0;
+         }
+@@ -77,7 +78,7 @@ int tb710fu_input_option(const char *name, unsigned name_len,
+         return 0;
+     }
+     if (name_is(name, name_len, "tb710fu-touch-irq")) {
+-        if (parse_level(value, &level) != 0 || level > 1) {
++        if (parse_level(value, value_len, &level) != 0 || level > 1) {
+             if (error) *error = "tb710fu-touch-irq wants 0..1";
+             return 0;
+         }
+@@ -85,7 +86,7 @@ int tb710fu_input_option(const char *name, unsigned name_len,
+         return 0;
+     }
+     if (name_is(name, name_len, "tb710fu-input-verbose")) {
+-        if (parse_level(value, &level) != 0 || level > 1) {
++        if (parse_level(value, value_len, &level) != 0 || level > 1) {
+             if (error) *error = "tb710fu-input-verbose wants 0..1";
+             return 0;
+         }
+@@ -93,19 +94,19 @@ int tb710fu_input_option(const char *name, unsigned name_len,
+         return 0;
+     }
+     if (name_is(name, name_len, "tb710fu-input-frames")) {
+-        int digits = 0;
++        size_t digits = 0;
+         int number = 0;
+ 
+-        if (!value || !value[0]) {
++        if (value_len == 0) {
+             if (error) *error = "tb710fu-input-frames wants a count";
+             return 0;
+         }
+-        while (value[digits] >= '0' && value[digits] <= '9') {
++        while (digits < value_len && value[digits] >= '0' && value[digits] <= '9') {
+             number = number * 10 + (value[digits] - '0');
+             if (number > 100000) number = 100000;
+             ++digits;
+         }
+-        if (value[digits] != '\0') {
++        if (digits != value_len) {
+             if (error) *error = "tb710fu-input-frames wants a count";
+             return 0;
+         }
+@@ -115,6 +116,13 @@ int tb710fu_input_option(const char *name, unsigned name_len,
+     return 1; /* not ours */
+ }
+ 
++int tb710fu_input_option(const char *name, unsigned name_len,
++                         const char *value, struct tb710fu_input_options *options,
++                         const char **error)
++{
++    return input_option(name, name_len, value, value ? strlen(value) : 0, options, error);
++}
++
+ int tb710fu_input_bootargs(const char *arguments,
+                            struct tb710fu_input_options *options,
+                            const char **first_error)
+@@ -150,7 +158,8 @@ int tb710fu_input_bootargs(const char *arguments,
+             name_len = (unsigned)(end - start);
+         }
+         if (name_len == 0u) continue;
+-        if (tb710fu_input_option(start, name_len, value, options, &error) == 0) {
++        const size_t value_len = value ? (size_t)(end - value) : 0;
++        if (input_option(start, name_len, value, value_len, options, &error) == 0) {
+             ++applied;
+             if (error && first_error && !*first_error) *first_error = error;
+         }
+diff --git a/package/Tb710fuInput/Tb710fuInputHardware.h b/package/Tb710fuInput/Tb710fuInputHardware.h
+index 6dd29cf3aa846c403280c92baa1b173ea2c229a6..20e0eaffd9bfde4d66759754dfbfe903f07efcd2 100644
+--- a/package/Tb710fuInput/Tb710fuInputHardware.h
++++ b/package/Tb710fuInput/Tb710fuInputHardware.h
+@@ -83,25 +83,35 @@
+  *   spi4 clocks = <&gcc GCC_QUPV3_WRAP1_S4_CLK>
+  *   spi4 power-domains = <&rpmhpd RPMHPD_CX>
+  *
+- * Only the window base is a DTS fact. The branch/RCG register offsets inside
+- * GCC are not described by any pinned file, so this port does not write them:
+- * it requires the SE to be already clocked by the firmware that handed the
+- * device over (see Tb710fuInputProbe.cpp, stage 2 "clock present" check).
++ * The DTS identifies the clock. The offsets below come from the matching
++ * SM8650 Linux clock driver. The port reuses the firmware's root clock
++ * configuration and votes for the serial engine branch when needed.
+  */
+ #define TB710FU_GCC_BASE            UINT64_C(0x00100000)
+ #define TB710FU_GCC_BYTES           0x1F4200u
++/* gcc-sm8650.c: gcc_qupv3_wrap1_s4_clk and gcc_qupv3_wrap1_s4_clk_src.
++ * clk-rcg2.c places CFG_RCGR at CMD_RCGR + 4. */
++#define TB710FU_GCC_SE4_CBCR        0x183BCu
++#define TB710FU_GCC_SE4_RCG_CFG     0x183CCu
++#define TB710FU_GCC_SE4_VOTE        0x52008u
++#define TB710FU_GCC_SE4_VOTE_MASK   (1u << 26)
++#define TB710FU_GCC_BRANCH_OFF      (1u << 31)
+ 
+ /* ---- Pin control: sm8650.dtsi pinctrl@f100000 ----
+  *   reg = <0 0x0f100000 0 0x300000>; gpio-controller; #gpio-cells = <2>;
+  *   gpio-ranges = <&tlmm 0 0 211>; interrupts = <GIC_SPI 208 ...>;
+- * The pin function is already set by the firmware that hands the SE over
+- * ("qup1_se4" on pins 48..51), so this port never maps or reprograms TLMM;
+- * these constants are provenance only and no code reads them.
++ * pinctrl-sm8650.c describes one control register per GPIO at a 4 KiB stride.
++ * Its group table selects qup1_se4 as function 1 on pins 48 through 51.
+  */
+ #define TB710FU_TLMM_BASE           UINT64_C(0x0F100000)
+ #define TB710FU_TLMM_BYTES          0x300000u
+ #define TB710FU_TLMM_GPIO_COUNT     211u
+ #define TB710FU_TLMM_SUMMARY_GIC_SPI 208u
++#define TB710FU_TLMM_GPIO_STRIDE     0x1000u
++#define TB710FU_TLMM_MUX_SHIFT       2u
++#define TB710FU_TLMM_MUX_MASK        0xFu
++#define TB710FU_TLMM_PULL_MASK       0x3u
++#define TB710FU_TLMM_DRIVE_MASK      (0x7u << 6)
+ 
+ /* ---- PMIC keys ----
+  *
+diff --git a/package/Tb710fuInput/Tb710fuNvt.c b/package/Tb710fuInput/Tb710fuNvt.c
+index 6f0047e385604187a7b02fea31b4b63f7286429e..9cb9faf8111f3b9703e8c133981d55e9d197181a 100644
+--- a/package/Tb710fuInput/Tb710fuNvt.c
++++ b/package/Tb710fuInput/Tb710fuNvt.c
+@@ -82,7 +82,7 @@ int tb710fu_nvt_read(struct tb710fu_nvt_chip *chip, uint32_t address, uint8_t *d
+         result = nvt_set_page(chip, address + (uint32_t)done);
+         if (result != TB710FU_NVT_OK) return result;
+         chip->scratch[0] = (uint8_t)((address + done) & 0x7Fu);
+-        chip->scratch[1] = 0u;
++        memset(chip->scratch + 1, 0, chunk + 1);
+         result = nvt_xfer(chip, chip->scratch, chip->rx, chunk + 2u);
+         if (result != TB710FU_NVT_OK) return result;
+         memcpy(data + done, &chip->rx[2], chunk);
+@@ -207,6 +207,41 @@ int tb710fu_nvt_read_frame(struct tb710fu_nvt_chip *chip, uint8_t *frame)
+     return tb710fu_nvt_read(chip, chip->event_buf, &frame[1], TB710FU_NVT_FRAME_BYTES);
+ }
+ 
++int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
++                              unsigned width, unsigned height,
++                              struct tb710fu_nvt_point *points, size_t capacity)
++{
++    const size_t stride = 6;
++    unsigned seen = 0;
++    size_t count = 0;
++    unsigned recovery = 0;
++    unsigned watchdog = 0;
++
++    if (!report || !points || !width || !height || bytes < stride * TB710FU_NVT_MAX_CONTACTS)
++        return TB710FU_NVT_ERR_PARAM;
++
++    for (size_t i = 0; i < stride; ++i) {
++        recovery += report[i] == 0x77u;
++        watchdog += report[i] == 0xfdu || report[i] == 0xfeu;
++    }
++    if (recovery == stride || watchdog == stride)
++        return TB710FU_NVT_ERR_FRAME;
++
++    for (size_t i = 0; i < TB710FU_NVT_MAX_CONTACTS && count < capacity; ++i) {
++        const uint8_t *slot = report + i * stride;
++        const unsigned id = slot[0] >> 3;
++        const unsigned state = slot[0] & 7u;
++        const unsigned x = ((unsigned)slot[1] * 256u + slot[2]) / 10u;
++        const unsigned y = ((unsigned)slot[3] * 256u + slot[4]) / 10u;
++        if (id == 0 || id > TB710FU_NVT_MAX_CONTACTS || (state != 1 && state != 2) ||
++            x >= width || y >= height || (seen & (1u << id)))
++            continue;
++        seen |= 1u << id;
++        points[count++] = (struct tb710fu_nvt_point){(uint8_t)id, (uint16_t)x, (uint16_t)y};
++    }
++    return (int)count;
++}
++
+ int tb710fu_nvt_frame_parse(const uint8_t *frame, size_t bytes, struct tb710fu_nvt_peek *peek)
+ {
+     const size_t base = TB710FU_NVT_PEEK_OFFSET;
+diff --git a/package/Tb710fuInput/Tb710fuNvt.h b/package/Tb710fuInput/Tb710fuNvt.h
+index 1e611daf3ef37912e7a48f61451dba850f63e423..4cd14c160b781906c0dc1e6b7cda1e6264431d31 100644
+--- a/package/Tb710fuInput/Tb710fuNvt.h
++++ b/package/Tb710fuInput/Tb710fuNvt.h
+@@ -73,6 +73,7 @@
+ #define TB710FU_NVT_ROWS             40u
+ #define TB710FU_NVT_NODES            (TB710FU_NVT_COLUMNS * TB710FU_NVT_ROWS)
+ #define TB710FU_NVT_MAX_CONTACTS     10u
++#define TB710FU_NVT_POINT_REPORT_BYTES 108u /* stock TB710FU POINT_DATA_LEN, including trailer */
+ #define TB710FU_NVT_MAX_PEAKS        16u
+ #define TB710FU_NVT_COORD_UNITS      16   /* sub-pixel fixed point for centroids */
+ 
+@@ -90,6 +91,16 @@
+ #define TB710FU_NVT_ERR_STATE        (-75)
+ #define TB710FU_NVT_ERR_FW           (-42)   /* firmware header inconsistent */
+ 
++struct tb710fu_nvt_point {
++    uint8_t id;
++    uint16_t x;
++    uint16_t y;
++};
++
++int tb710fu_nvt_decode_points(const uint8_t *report, size_t bytes,
++                              unsigned width, unsigned height,
++                              struct tb710fu_nvt_point *points, size_t capacity);
++
+ /* One SPI transaction. The driver gives this to GENI; the host tests provide
+  * a model. `len` covers the whole transaction including the command byte. */
+ struct tb710fu_nvt_bus {
+diff --git a/package/Tb710fuInput/host/Tb710fuInputHostTests.c b/package/Tb710fuInput/host/Tb710fuInputHostTests.c
+index 75822b0a4b336e82b38de926c4b206ce8dfc5d44..5a42c1d887cf58c777a5263508f3bdaf981fb15b 100644
+--- a/package/Tb710fuInput/host/Tb710fuInputHostTests.c
++++ b/package/Tb710fuInput/host/Tb710fuInputHostTests.c
+@@ -14,6 +14,7 @@
+ 
+ #include "Tb710fuGeni.h"
+ #include "Tb710fuHid.h"
++#include "Tb710fuInputConfig.h"
+ #include "Tb710fuInputHardware.h"
+ #include "Tb710fuKeys.h"
+ #include "Tb710fuNvt.h"
+@@ -64,6 +65,8 @@ struct geni_model {
+     size_t cmd_len;
+     unsigned fuse_reads;
+     unsigned reads;
++    unsigned irq_enables;
++    int mask_watermarks;
+     int no_completion;
+     int cancel_ack;
+     unsigned delay_us;
+@@ -119,7 +122,7 @@ static uint32_t model_read(void *ctx, uint32_t offset)
+         return model->regs[offset / 4];
+     case TB710FU_GENI_M_IRQ_STATUS:
+         if (!model->no_completion) model_complete(model);
+-        return model->irq;
++        return model->mask_watermarks ? model->irq & TB710FU_GENI_M_CMD_DONE : model->irq;
+     case TB710FU_GENI_TX_FIFO_STATUS:
+         return (uint32_t)model->tx_count;
+     case TB710FU_GENI_RX_FIFO_STATUS: {
+@@ -152,6 +155,7 @@ static void model_write(void *ctx, uint32_t offset, uint32_t value)
+ {
+     struct geni_model *model = model_of(ctx);
+ 
++    if (offset == TB710FU_GENI_IRQ_EN && value != 0u) model->irq_enables++;
+     switch (offset) {
+     case TB710FU_GENI_TX_FIFO:
+         if (model->tx_count < 256) model->tx[model->tx_count++] = value;
+@@ -251,6 +255,7 @@ static void test_geni(void)
+     CHECK_EQ(tb710fu_geni_init(&spi), TB710FU_GENI_OK);
+     CHECK_EQ(spi.state, TB710FU_GENI_IDLE);
+     CHECK_EQ(model.regs[TB710FU_GENI_IRQ_EN / 4], 0u);   /* polled: no interrupt */
++    CHECK_EQ(model.irq_enables, 0u);                     /* including during setup */
+     CHECK_EQ(model.regs[TB710FU_GENI_RX_WATERMARK / 4], 13u);
+     CHECK_EQ(tb710fu_geni_set_clock(&spi, 9600000u, 19200000u, 0u), TB710FU_GENI_OK);
+     CHECK_EQ(model.regs[TB710FU_GENI_SER_M_CLK_CFG / 4],
+@@ -264,7 +269,9 @@ static void test_geni(void)
+ 
+     /* Full duplex loopback: what went into the FIFO comes back byte for byte. */
+     memset(rx, 0, sizeof(rx));
++    model.mask_watermarks = 1;
+     CHECK_EQ(tb710fu_geni_transfer(&spi, tx, rx, sizeof(tx), 0), TB710FU_GENI_OK);
++    CHECK_EQ(model.cmd_opcode, 3);  /* SM8650 driver composes the TX and RX bits */
+     CHECK_EQ(memcmp(tx, rx, sizeof(tx)), 0);
+     CHECK_EQ(spi.state, TB710FU_GENI_IDLE);
+     CHECK_EQ(model.regs[TB710FU_GENI_SPI_WORD_LEN / 4],
+@@ -402,6 +409,22 @@ static void test_nvt(void)
+     CHECK_EQ(tb710fu_nvt_chip_init(&chip, &bus, scratch, 2u, rx, sizeof(rx)),
+              TB710FU_NVT_ERR_PARAM);
+ 
++    uint8_t report[TB710FU_NVT_POINT_REPORT_BYTES] = {
++        0x09, 0x7c, 0xf6, 0x4e, 0x16, 1, /* finger 1 approaches the lower-right corner */
++        0x0a, 0, 0, 0, 0, 1,            /* duplicated ID */
++        0x11, 0x7d, 0, 0, 0, 1,         /* finger 2 is outside the panel */
++        0x01, 0, 0, 0, 0, 1,            /* ID zero is invalid */
++    };
++    struct tb710fu_nvt_point points[TB710FU_NVT_MAX_CONTACTS];
++    CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200, 2000,
++                                      points, TB710FU_NVT_MAX_CONTACTS), 1);
++    CHECK_EQ(points[0].id, 1u);
++    CHECK_EQ(points[0].x, 3199u);
++    CHECK_EQ(points[0].y, 1999u);
++    memset(report, 0x77, 6);
++    CHECK_EQ(tb710fu_nvt_decode_points(report, sizeof(report), 3200, 2000,
++                                      points, TB710FU_NVT_MAX_CONTACTS), TB710FU_NVT_ERR_FRAME);
++
+     /* Page-select + write + read round trip across a chunk boundary. */
+     for (i = 0; i < sizeof(data); ++i) data[i] = (uint8_t)(0x40u + i);
+     CHECK_EQ(tb710fu_nvt_write(&chip, 0x1FB104u, data, sizeof(data)), TB710FU_NVT_OK);
+@@ -886,6 +909,24 @@ static void test_firmware(void)
+     CHECK_EQ(tb710fu_nvt_firmware_parse(NULL, sizeof(image), &firmware), TB710FU_NVT_ERR_PARAM);
+ }
+ 
++static void test_input_bootargs(void)
++{
++    struct tb710fu_input_options options;
++    const char *error = NULL;
++    CHECK_EQ(tb710fu_input_bootargs(
++        "-v tb710fu-touch=3 tb710fu-keys=1 tb710fu-input-frames=12 smp=1",
++        &options, &error), 3);
++    CHECK(error == NULL);
++    CHECK_EQ(options.touch_stage, TB710FU_TOUCH_FULL);
++    CHECK_EQ(options.keys_stage, TB710FU_KEYS_ON);
++    CHECK_EQ(options.frame_limit, 12);
++
++    CHECK_EQ(tb710fu_input_bootargs("tb710fu-touch=30 tb710fu-keys=1", &options, &error), 2);
++    CHECK(error != NULL);
++    CHECK_EQ(options.touch_stage, TB710FU_TOUCH_OFF);
++    CHECK_EQ(options.keys_stage, TB710FU_KEYS_ON);
++}
++
+ /* =================================== main ================================== */
+ 
+ int main(void)
+@@ -896,6 +937,7 @@ int main(void)
+     test_hid();
+     test_spmi_and_keys();
+     test_firmware();
++    test_input_bootargs();
+ 
+     if (g_failures) {
+         printf("FAILED %d of %d checks\n", g_failures, g_checks);

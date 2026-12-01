@@ -9,6 +9,8 @@
 | [源码、补丁和上游版本](docs/SOURCES.md) | RAW10 转 Core Media、USB-C 连接状态、蓝牙串口、Wi-Fi 重连、GICv3 中断和图形行对齐实验 |
 | [下一轮交接](docs/HANDOFF.md) | 复测次序、记录格式和可复制的协作提示词 |
 
+[下载 12 月 1 日的补丁版](https://github.com/fakerUZI/tb710fu-macos/releases/tag/patches-20261201)，三份新增补丁覆盖触控输入、USB-C 状态和背光诊断。
+
 ## 在 Mac 上复核
 
 安装 Xcode Command Line Tools 后，在仓库根目录运行以下命令。

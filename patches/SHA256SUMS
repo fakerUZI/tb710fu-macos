@@ -1,0 +1,6 @@
+5b118946559c35fb2371bd9945691aa317b77d79fec93e3873c8e7a8da28a0df  patches/adreno-metal/0002-use-runtime-iosurface-row-alignment.patch
+25080a6885714d100ba20b2e275f179a52cf4695056fef2a062b384e07ec7710  patches/armcpu/0001-dispatch-gicv3-lpis.patch
+c78128624190c7e179664a7f7c4fc70e1bdead5929318c2c336a96e2b242ba84  patches/ath12k-wifi/station-reconnect.patch
+248158d2b2a3853f4b37ff7e1ee06ccddba4b70f05e54409b07b52a89556f127  patches/backlight/0001-log-geni-i2c-state.patch
+656286b407bc084e30936f223691566e60d784839f1f360e24b11e51d32347d7  patches/touch-input/0001-touch-spi-and-point-reports.patch
+210b2cf3483a767e0181fe0c08e9255b27e6d48197e1b867710c89d22795d455  patches/usb-c/0001-export-ucsi-connector-status.patch
