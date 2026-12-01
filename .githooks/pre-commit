@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Check the Git index for disk images, packaged payloads and LFS pointers."""
+import os
+from pathlib import PurePosixPath
+import re
+import subprocess
+import sys
+
+# Match actual payload endings. A build script or checksum may name its input.
+PAYLOAD_NAME = re.compile(
+    r"\.(?:img|iso|raw|ext[234]|qcow2?|vhdx?|vmdk|dmg|sparse|squashfs|erofs|"
+    r"zst|gz|xz|bz2|lz4|zip|7z|tar|tgz|tbz2)(?:\.\d+)?$"
+    r"|\.(?:part\d+|sparsechunk\.\d+|z\d\d|\d{3})$", re.I
+)
+MAGIC = (b"ANDROID!", b"VNDRBOOT", b"AVB0", b"QFI\xfb", b"\x3a\xff\x26\xed",
+         b"hsqs", b"PK\x03\x04", b"7z\xbc\xaf\x27\x1c", b"\x1f\x8b", b"\xfd7zXZ\x00",
+         b"\x28\xb5\x2f\xfd", b"BZh", b"\x04\x22\x4d\x18", b"version https://git-lfs.github.com/spec/")
+SIGNATURES = ((257, b"ustar"), (512, b"EFI PART"), (4096, b"EFI PART"),
+              (1080, b"\x53\xef"), (1024, b"\xe2\xe1\xf5\xe0"), (32769, b"CD001"))
+
+
+def payload_header(header):
+    # ext's two-byte magic alone also occurs in ordinary source and media.
+    if header.startswith(MAGIC):
+        return True
+    return any(header.startswith(sig, offset) and b"\0" in header[:2048]
+               for offset, sig in SIGNATURES)
+
+
+def main():
+    records = subprocess.check_output(["git", "ls-files", "--stage", "-z"]).split(b"\0")
+    bad = set()
+    objects = {}
+    for record in filter(None, records):
+        metadata, path = record.split(b"\t", 1)
+        mode, oid, stage = metadata.split()
+        name = os.fsdecode(path)
+        if PAYLOAD_NAME.search(name) or PurePosixPath(name).name in {"Image", "zImage", "bzImage"}:
+            bad.add(name)
+        if mode.startswith(b"100"):
+            objects.setdefault(oid, []).append(name)
+
+    # Inspect each distinct staged blob once. The working copy can differ.
+    with subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE) as batch:
+        for oid, names in objects.items():
+            batch.stdin.write(oid + b"\n")
+            batch.stdin.flush()
+            _, kind, size = batch.stdout.readline().split()
+            if kind != b"blob":
+                raise ValueError("Unexpected Git object")
+            remaining = int(size)
+            header = batch.stdout.read(min(remaining, 65536))
+            if payload_header(header):
+                bad.update(names)
+            remaining -= len(header)
+            while remaining:
+                chunk = batch.stdout.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise EOFError("Short Git object")
+                remaining -= len(chunk)
+            if batch.stdout.read(1) != b"\n":
+                raise ValueError("Incomplete Git object")
+        batch.stdin.close()
+    if bad:
+        print("Keep these image, archive or LFS payloads outside Git:", file=sys.stderr)
+        for name in sorted(bad):
+            print(name, file=sys.stderr)
+    return int(bool(bad))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

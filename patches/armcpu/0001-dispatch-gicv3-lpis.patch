@@ -1,0 +1,68 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -1,4 +1,5 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "ArmGicLpi.h"
+ #include <IOKit/IOCPU.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+@@ -300,6 +301,12 @@
+   }
+   return candidate;
+ }
++static ArmGicLpiDomain gLpiDomain;
++extern "C" bool armcpu_install_lpi_handler(ArmGicLpiHandler handler)
++{
++  return gLpiDomain.install(handler);
++}
++
+ static bool spiDispatch (uint32_t intid)
+ {
+   bool handled = false;
+@@ -760,8 +767,10 @@
+     armcpu_irq_phase=1;
+     uint64_t id;
+     __asm__ volatile ("mrs %0, icc_iar1_el1" : "=r" (id));
+-    armcpu_irq_id=static_cast<uint32_t>(id & 0xffffff);
+-    if ((id & 0xffffff) >= 1020) {
++    const uint32_t intid = static_cast<uint32_t>(id & 0xffffff);
++    const ArmGicIrqClass irqClass = armGicIrqClass(intid);
++    armcpu_irq_id=intid;
++    if (irqClass == ArmGicIrqClass::special) {
+       armcpu_irq_phase=0;
+       if (drained > 128) { armcpu_irq_long_drains = armcpu_irq_long_drains + 1; }
+       if (drained > armcpu_irq_drain_most) { armcpu_irq_drain_most = drained; }
+@@ -795,21 +804,28 @@
+       if (ipi_handler != nullptr) { ipi_handler (); }
+       armcpu_irq_phase = 5;
+     } else {
+-      const uint32_t intid = static_cast<uint32_t> (id & 0xffffff);
+       core.deviceInterrupts = core.deviceInterrupts + 1;
+       wokenBy (core, 2);
+       armcpu_irq_phase = 7;
+-      if (spiDispatch (intid)) {
+-      } else if (intid >= 32 && gDist != 0) {
++      if (irqClass == ArmGicIrqClass::lpi) {
++        gLpiDomain.dispatch(intid);
++      } else if (irqClass == ArmGicIrqClass::legacy && !spiDispatch(intid)) {
++        if (intid < 32 || !gDist) {
++          panic ("ArmCpu: unexpected architectural IRQ %llu", id);
++        }
+         armcpu_spi_unhandled = armcpu_spi_unhandled + 1;
+         armcpu_spi_unhandled_id = intid;
+         write32 (gDist, 0x180 + (intid / 32) * 4, 1U << (intid % 32));
+-      } else {
+-        panic ("ArmCpu: unexpected architectural IRQ %llu", id);
+       }
+     }
+     armcpu_irq_phase=6;
+     __asm__ volatile ("msr icc_eoir1_el1, %0; isb" :: "r" (id) : "memory");
++    // This board does not configure extended peripheral IRQs. Complete the acknowledge
++    // without touching legacy distributor registers or draining an unowned level source forever.
++    if (irqClass == ArmGicIrqClass::extendedOrReserved) {
++      armcpu_irq_phase = 0;
++      break;
++    }
+   }
+ }
+ 
